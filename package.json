@@ -1,0 +1,64 @@
+{
+  "name": "div-finder",
+  "displayName": "Div Finder",
+  "description": "Easily locate HTML/JSX elements in your source code by matching UUIDs from the browser inspector.",
+  "version": "0.0.1",
+  "publisher": "ankit",
+  "engines": {
+    "vscode": ">=1.50.0"
+  },
+  "categories": [
+    "Other",
+    "Programming Languages"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onCommand:div-finder.addUuids",
+    "onCommand:div-finder.findUuid",
+    "onCommand:div-finder.openUuidPanel",
+    "onCommand:div-finder.rebuildDb",
+    "onCommand:div-finder.exportDb"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "div-finder.addUuids",
+        "title": "Add UUIDs to class/className",
+        "category": "Div Finder"
+      },
+      {
+        "command": "div-finder.findUuid",
+        "title": "Find UUID and Open",
+        "category": "Div Finder"
+      },
+      {
+        "command": "div-finder.openUuidPanel",
+        "title": "Open UUID Database",
+        "category": "Div Finder"
+      },
+      {
+        "command": "div-finder.rebuildDb",
+        "title": "Rebuild UUID Index",
+        "category": "Div Finder"
+      },
+      {
+        "command": "div-finder.exportDb",
+        "title": "Export UUID DB",
+        "category": "Div Finder"
+      }
+    ]
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "pretest": "npm run lint",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.106.1",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "eslint": "^9.39.1",
+    "@vscode/test-cli": "^0.0.12",
+    "@vscode/test-electron": "^2.5.2"
+  }
+}

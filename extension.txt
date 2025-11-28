@@ -1,0 +1,432 @@
+const vscode = require('vscode');
+const crypto = require('crypto');
+const UUID_KEY = 'divFinder.uuidIndex';
+
+// ---------- Utilities ----------
+function generateUuid() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = (crypto.randomBytes(1)[0] % 16) | 0;
+    const v = c === 'x' ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+function looksLikeUuid(token) {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(token);
+}
+// Normalize class string and append uuid if last token not uuid
+function ensureUuidOnClassString(classStr) {
+  const parts = classStr.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) return classStr;
+  const last = parts[parts.length - 1];
+  if (looksLikeUuid(last)) return classStr;
+  parts.push(generateUuid());
+  return parts.join(' ');
+}
+
+// Simple heuristic to find enclosing function/class name by scanning up lines.
+// Not perfect but practical: checks for "function name(", "const name = (", "const name = function", "class Name", "name: (", "name = (" etc.
+function getEnclosingFunctionPath(document, lineNumber) {
+  for (let l = lineNumber; l >= 0; l--) {
+    const line = document.lineAt(l).text.trim();
+    // function declaration: function foo(...) { }
+    let m = line.match(/^function\s+([A-Za-z0-9_$]+)\s*\(/);
+    if (m) return `${m[1]} (function)`;
+
+    // const foo = (...) => or const foo = function(
+    m = line.match(/^(?:const|let|var)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?(?:\(|function|\w)/);
+    if (m) return `${m[1]} (var)`;
+
+    // class MyComp extends React.Component
+    m = line.match(/^class\s+([A-Za-z0-9_$]+)/);
+    if (m) return `${m[1]} (class)`;
+
+    // method shorthand: foo(...) {  (inside a class or object)
+    m = line.match(/^([A-Za-z0-9_$]+)\s*\(/);
+    if (m) return `${m[1]} (method)`;
+
+    // JSX component return bracket: <SomeComponent ...> — detect nearest JSX tag above
+    m = line.match(/^<([A-Za-z0-9_$.]+)/);
+    if (m) return `${m[1]} (jsx)`;
+  }
+  return '(root)';
+}
+
+// ---------- File processing (same heuristics as before) ----------
+function processFileText(text) {
+  let changed = false;
+
+  // double quoted
+  text = text.replace(/class(Name)?\s*=\s*"([^"]*)"/g, (m, namePart, inner) => {
+    const newInner = ensureUuidOnClassString(inner);
+    if (newInner !== inner) changed = true;
+    return `class${namePart || ''}="${newInner}"`;
+  });
+
+  // single quoted
+  text = text.replace(/class(Name)?\s*=\s*'([^']*)'/g, (m, namePart, inner) => {
+    const newInner = ensureUuidOnClassString(inner);
+    if (newInner !== inner) changed = true;
+    return `class${namePart || ''}='${newInner}'`;
+  });
+
+  // template literal without interpolation: className={`some classes`}
+  text = text.replace(/class(Name)?\s*=\s*{\s*`([^${}]*)`\s*}/g, (m, namePart, inner) => {
+    const newInner = ensureUuidOnClassString(inner);
+    if (newInner !== inner) changed = true;
+    return `class${namePart || ''}={\`${newInner}\`}`;
+  });
+
+  // className={"..."} or {'...'}
+  text = text.replace(/class(Name)?\s*=\s*{\s*"([^"]*)"\s*}/g, (m, namePart, inner) => {
+    const newInner = ensureUuidOnClassString(inner);
+    if (newInner !== inner) changed = true;
+    return `class${namePart || ''}={\"${newInner}\"}`;
+  });
+  text = text.replace(/class(Name)?\s*=\s*{\s*'([^']*)'\s*}/g, (m, namePart, inner) => {
+    const newInner = ensureUuidOnClassString(inner);
+    if (newInner !== inner) changed = true;
+    return `class${namePart || ''}={'${newInner}'}`;
+  });
+
+  return { text, changed };
+}
+
+// ---------- Index DB helpers (globalState) ----------
+async function readDb(context) {
+  const raw = context.globalState.get(UUID_KEY, []);
+  return Array.isArray(raw) ? raw : [];
+}
+async function writeDb(context, arr) {
+  await context.globalState.update(UUID_KEY, arr);
+}
+async function addOrReplaceDbEntries(context, entries) {
+  // entries: array of {uuid, uri, line, functionPath}
+  const db = await readDb(context);
+  // create map by uuid+uri+line to avoid dupes
+  const key = e => `${e.uuid}::${e.uri}::${e.line}`;
+  const existingMap = new Map(db.map(d => [key(d), d]));
+  for (const e of entries) existingMap.set(key(e), e);
+  const merged = Array.from(existingMap.values());
+  await writeDb(context, merged);
+  return merged;
+}
+async function rebuildIndexFromWorkspace(context) {
+  // find all src files
+  const files = await vscode.workspace.findFiles('**/src/**/*.{js,jsx,ts,tsx}', '**/node_modules/**');
+  const results = [];
+  for (const uri of files) {
+    try {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const text = doc.getText();
+      // find all uuids in file
+      const uuidRegex = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/ig;
+      let match;
+      while ((match = uuidRegex.exec(text)) !== null) {
+        const idx = match.index;
+        const pos = doc.positionAt(idx);
+        const line = pos.line;
+        const uuid = match[0];
+        const functionPath = getEnclosingFunctionPath(doc, line);
+        results.push({
+          uuid,
+          uri: uri.toString(),
+          line,
+          functionPath
+        });
+      }
+    } catch (err) {
+      console.error('rebuildIndex error', uri.fsPath, err);
+    }
+  }
+  await writeDb(context, results);
+  return results;
+}
+
+// ---------- Core command: addUuidsToProjectSrc (modify files and index) ----------
+async function addUuidsToProjectSrc(context) {
+  if (!vscode.workspace.workspaceFolders || vscode.workspace.workspaceFolders.length === 0) {
+    vscode.window.showErrorMessage('Open a workspace/folder first.');
+    return;
+  }
+
+  const files = await vscode.workspace.findFiles('**/src/**/*.{js,jsx,ts,tsx}', '**/node_modules/**');
+  if (!files || files.length === 0) {
+    vscode.window.showInformationMessage('No frontend files found under src/');
+    return;
+  }
+
+  const total = files.length;
+  let modifiedCount = 0;
+  const collectedEntries = [];
+
+  for (const uri of files) {
+    try {
+      const doc = await vscode.workspace.openTextDocument(uri);
+      const originalText = doc.getText();
+      const { text: newText, changed } = processFileText(originalText);
+      if (changed && newText !== originalText) {
+        const edit = new vscode.WorkspaceEdit();
+        const fullRange = new vscode.Range(doc.positionAt(0), doc.positionAt(originalText.length));
+        edit.replace(uri, fullRange, newText);
+        const applied = await vscode.workspace.applyEdit(edit);
+        if (applied) {
+          await doc.save();
+          modifiedCount++;
+        }
+      }
+      // after potential change, re-open actual document to index uuids
+      const doc2 = await vscode.workspace.openTextDocument(uri);
+      const text2 = doc2.getText();
+      const uuidRegex = /[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}/ig;
+      let match;
+      while ((match = uuidRegex.exec(text2)) !== null) {
+        const idx = match.index;
+        const pos = doc2.positionAt(idx);
+        const line = pos.line;
+        const uuid = match[0];
+        const functionPath = getEnclosingFunctionPath(doc2, line);
+        collectedEntries.push({
+          uuid,
+          uri: uri.toString(),
+          line,
+          functionPath
+        });
+      }
+    } catch (err) {
+      console.error('Error processing', uri.fsPath, err);
+    }
+  }
+
+  // merge into DB
+  const merged = await addOrReplaceDbEntries(context, collectedEntries);
+
+  vscode.window.showInformationMessage(`Scanned ${total} files — modified ${modifiedCount} files — indexed ${collectedEntries.length} UUIDs (DB total: ${merged.length}).`);
+  return merged;
+}
+
+// ---------- Command: find UUID and open location ----------
+async function findUuidAndOpen(context) {
+  const input = await vscode.window.showInputBox({
+    prompt: 'Paste or type the UUID to find (v4).',
+    ignoreFocusOut: true,
+    placeHolder: 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'
+  });
+  if (!input) return;
+
+  const uuid = input.trim();
+  if (!looksLikeUuid(uuid)) {
+    vscode.window.showErrorMessage('Invalid UUID format.');
+    return;
+  }
+
+  const db = await readDb(context);
+  const matches = db.filter(d => d.uuid.toLowerCase() === uuid.toLowerCase());
+  if (matches.length === 0) {
+    vscode.window.showInformationMessage('UUID not found in database. Try rebuilding the index (Rebuild UUID DB).');
+    return;
+  }
+
+  // If multiple matches, ask user which
+  let chosen = matches[0];
+  if (matches.length > 1) {
+    const qp = await vscode.window.showQuickPick(matches.map(m => `${vscode.Uri.parse(m.uri).fsPath}:${m.line} — ${m.functionPath}`), {
+      placeHolder: 'Multiple matches found — pick one'
+    });
+    if (!qp) return;
+    const idx = matches.findIndex(m => `${vscode.Uri.parse(m.uri).fsPath}:${m.line} — ${m.functionPath}` === qp);
+    chosen = matches[idx];
+  }
+
+  // open file and reveal line
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(chosen.uri));
+  const editor = await vscode.window.showTextDocument(doc, { preview: false });
+  const line = chosen.line;
+  const range = new vscode.Range(new vscode.Position(line, 0), new vscode.Position(line, 0));
+  editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+  editor.selection = new vscode.Selection(range.start, range.start);
+}
+
+// ---------- Webview panel UI ----------
+function createUuidWebviewPanel(context) {
+  const panel = vscode.window.createWebviewPanel('divFinderUuidDb', 'Div Finder — UUID DB', vscode.ViewColumn.One, {
+    enableScripts: true,
+    retainContextWhenHidden: true
+  });
+
+  // Provide initial HTML with a simple search input and list area
+  panel.webview.html = getWebviewHtml(panel.webview, context.extensionUri);
+
+  // Handle messages from webview
+  panel.webview.onDidReceiveMessage(async (msg) => {
+    if (msg.command === 'refresh') {
+      const db = await readDb(context);
+      panel.webview.postMessage({ command: 'db', payload: db });
+    } else if (msg.command === 'open') {
+      const { uri, line } = msg.payload;
+      try {
+        const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(uri));
+        const editor = await vscode.window.showTextDocument(doc, { preview: false });
+        const range = new vscode.Range(new vscode.Position(line, 0), new vscode.Position(line, 0));
+        editor.revealRange(range, vscode.TextEditorRevealType.InCenter);
+        editor.selection = new vscode.Selection(range.start, range.start);
+      } catch (err) {
+        vscode.window.showErrorMessage('Unable to open file: ' + err.message);
+      }
+    } else if (msg.command === 'export') {
+      const db = await readDb(context);
+      const uri = await vscode.window.showSaveDialog({ filters: { 'JSON': ['json'] }, defaultUri: vscode.Uri.file('uuid-db.json') });
+      if (uri) {
+        await vscode.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(db, null, 2), 'utf8'));
+        vscode.window.showInformationMessage('Exported UUID DB to ' + uri.fsPath);
+      }
+    } else if (msg.command === 'rebuild') {
+      const items = await rebuildIndexFromWorkspace(context);
+      panel.webview.postMessage({ command: 'db', payload: items });
+      vscode.window.showInformationMessage(`Rebuilt DB — ${items.length} UUIDs found.`);
+    }
+  });
+
+  // Initial send of db
+  (async () => {
+    const db = await readDb(context);
+    panel.webview.postMessage({ command: 'db', payload: db });
+  })();
+
+  return panel;
+}
+
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function getWebviewHtml(webview, extensionUri) {
+  // Simple HTML UI — search input + list + buttons
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; padding: 12px; }
+.controls { display:flex; gap:8px; margin-bottom:8px; }
+input[type="text"] { flex:1; padding:6px; font-size:13px; }
+button { padding:6px 8px; }
+.list { margin-top:8px; max-height:70vh; overflow:auto; border-top:1px solid #ddd; padding-top:8px; }
+.item { padding:8px; border-bottom:1px solid #eee; cursor:pointer; }
+.item:hover { background:#f3f3f3; }
+.meta { font-size:11px; color:#666; }
+.badge { background:#eee; padding:2px 6px; border-radius:6px; font-size:11px; margin-left:6px; }
+</style>
+</head>
+<body>
+  <div class="controls">
+    <input id="q" type="text" placeholder="filter by uuid, file name, function name..." />
+    <button id="refresh">Refresh</button>
+    <button id="rebuild">Rebuild DB</button>
+    <button id="export">Export</button>
+  </div>
+  <div id="count"></div>
+  <div class="list" id="list"></div>
+
+<script>
+const vscode = acquireVsCodeApi();
+let db = [];
+
+function render(filter) {
+  const list = document.getElementById('list');
+  list.innerHTML = '';
+  const f = (filter || '').toLowerCase();
+  const filtered = db.filter(d => {
+    return (d.uuid && d.uuid.toLowerCase().includes(f)) ||
+           (d.uri && d.uri.toLowerCase().includes(f)) ||
+           (d.functionPath && d.functionPath.toLowerCase().includes(f));
+  });
+  document.getElementById('count').innerText = filtered.length + ' items';
+  for (const item of filtered) {
+    const el = document.createElement('div');
+    el.className = 'item';
+    el.innerHTML = '<div><strong>' + escapeHtml(item.uuid) + '</strong> <span class="badge">' + escapeHtml(item.functionPath) + '</span></div>'
+                  + '<div class="meta">' + escapeHtml(item.uri) + ' : ' + item.line + '</div>';
+    el.onclick = () => vscode.postMessage({ command: 'open', payload: { uri: item.uri, line: item.line } });
+    list.appendChild(el);
+  }
+}
+
+function escapeHtml(s) {
+  if (!s) return '';
+  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+document.getElementById('refresh').addEventListener('click', () => vscode.postMessage({ command: 'refresh' }));
+document.getElementById('rebuild').addEventListener('click', () => {
+  if (confirm('Rebuild DB from workspace (this will rescan src/ files)?')) {
+    vscode.postMessage({ command: 'rebuild' });
+  }
+});
+document.getElementById('export').addEventListener('click', () => vscode.postMessage({ command: 'export' }));
+document.getElementById('q').addEventListener('input', (e) => render(e.target.value));
+
+window.addEventListener('message', event => {
+  const msg = event.data;
+  if (msg.command === 'db') {
+    db = msg.payload || [];
+    render(document.getElementById('q').value);
+  }
+});
+
+// request initial db on load
+vscode.postMessage({ command: 'refresh' });
+</script>
+</body>
+</html>`;
+}
+
+// ---------- Activation ----------
+function activate(context) {
+  console.log('div-finder: activate() called');
+
+  // Command: add UUIDs and index (scans src/)
+  context.subscriptions.push(vscode.commands.registerCommand('div-finder.addUuids', async () => {
+    const confirm = await vscode.window.showQuickPick(['Yes, run it', 'Cancel'], { placeHolder: 'Add UUID classes to all class/className strings under src/?' });
+    if (confirm !== 'Yes, run it') return;
+    await addUuidsToProjectSrc(context);
+  }));
+
+  // Command: find a UUID and open location
+  context.subscriptions.push(vscode.commands.registerCommand('div-finder.findUuid', async () => {
+    await findUuidAndOpen(context);
+  }));
+
+  // Command: open webview DB panel
+  context.subscriptions.push(vscode.commands.registerCommand('div-finder.openUuidPanel', async () => {
+    createUuidWebviewPanel(context);
+  }));
+
+  // Command: rebuild DB from workspace (no edits)
+  context.subscriptions.push(vscode.commands.registerCommand('div-finder.rebuildDb', async () => {
+    const items = await rebuildIndexFromWorkspace(context);
+    vscode.window.showInformationMessage(`Rebuilt DB — ${items.length} UUIDs found.`);
+  }));
+
+  // Command: export DB quickly
+  context.subscriptions.push(vscode.commands.registerCommand('div-finder.exportDb', async () => {
+    const db = await readDb(context);
+    const uri = await vscode.window.showSaveDialog({ filters: { 'JSON': ['json'] }, defaultUri: vscode.Uri.file('uuid-db.json') });
+    if (uri) {
+      await vscode.workspace.fs.writeFile(uri, Buffer.from(JSON.stringify(db, null, 2), 'utf8'));
+      vscode.window.showInformationMessage('Exported UUID DB to ' + uri.fsPath);
+    }
+  }));
+
+  // Ensure DB key exists
+  (async () => {
+    const db = await readDb(context);
+    if (!Array.isArray(db)) await writeDb(context, []);
+  })();
+}
+
+function deactivate() {
+  // no special cleanup needed
+}
+
+module.exports = { activate, deactivate };
